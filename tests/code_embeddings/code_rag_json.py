@@ -8,6 +8,10 @@ from chromadb.utils import embedding_functions
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 import ollama
 
+from dotenv import load_dotenv
+
+load_dotenv(override=True)
+
 """
 Setup rag pipeline for multiple code files
 Use the JSON files created from code_extractor as context within RAG

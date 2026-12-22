@@ -22,6 +22,8 @@ from utils.pydantic_models import *
 
 from dotenv import load_dotenv
 
+from laya import Router
+
 T = TypeVar("T", bound=BaseModel)
 
 load_dotenv(override=True)
@@ -451,7 +453,18 @@ class LLMQueryEngine:
             len(seen_content),
         )
         return context.strip()
+    
+    def get_relevant_chunks(self,
+                            query: str,
+                            token_budget: int = 3000,
+                            max_chunks: int = 10):
+        candidates = self.retrieve_chunks(query, max_chunks)
+        if not candidates:
+            raise ValueError(f"No candidate chunks retrieved for query: {query}")
 
+        context = self.assemble_context(candidates, token_budget)
+        return context
+    
     def query_structured(
         self,
         query: str,
@@ -529,6 +542,20 @@ def init_engine(model_name: str, doc_json_file_path: str, **kwargs) -> LLMQueryE
     if model_name not in _engine_instances:
         _engine_instances[model_name] = LLMQueryEngine(doc_json_file_path, **kwargs)
     return _engine_instances[model_name]
+
+def query_decision_model(model_name,
+                         prompt, 
+                         answers,
+                         type='laya'):
+    if type == 'laya':
+        router = Router(device='cuda')
+        if model_name not in _engine_instances:
+            raise Exception(
+                f"Engine for model '{model_name}' not initialized. Call init_engine first."
+            )
+        engine = _engine_instances[model_name]
+        context = engine.get_relevant_chunks(prompt)
+        return router.predict('QUERY: ' + prompt + 'CONTEXT: '+context,answers,model="english")
 
 def query_llm(
     model_name: str,

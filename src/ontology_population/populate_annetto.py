@@ -19,7 +19,7 @@ from utils.known_layer_types import check_actfunc, check_pooling, check_norm
 from utils.constants import Constants as C
 from utils.annetto_utils import load_annetto_ontology
 from utils.util import get_sanitized_attr
-from utils.llm_service import init_engine, query_llm
+from utils.llm_service import init_engine, query_llm, query_decision_model
 from utils.pydantic_models import *
 from utils.logger_util import get_logger
 from utils.owl_utils import (
@@ -32,6 +32,7 @@ from utils.owl_utils import (
     entitiy_exists,
     assign_object_property_relationship,
 )
+from laya import Router
 
 global logger
 logger = get_logger("instantiate_annetto")
@@ -310,6 +311,11 @@ class OntologyProcessor:
         extra_instructions: str = "",
     ) -> str:
         return f"{task}\n{instructions}\n{examples}\n{extra_instructions}\nNow, for the following:\n{query}\n "
+
+    def _query_decision_model(self,
+                             prompt: str,
+                             answers: List[str]|Dict):
+            return query_decision_model(self.ann_config_name,prompt,answers)
 
     def _query_llm(
         self,
@@ -919,9 +925,9 @@ class OntologyProcessor:
         except Exception as e:
             self.logger.error(f"Error in _process_layers: {e}", exc_info=True)
 
-    def _process_task_characterization(self, network_instance: Thing) -> None:
+    def _process_task_characterization(self, network_instance: Thing, use_llm = False) -> None:
         network_name = self._unformat_instance_name(network_instance.name)
-
+        self.logger.info("Process task characterization")
         try:
             if not isinstance(network_instance, Thing):
                 self.logger.error(
@@ -1003,18 +1009,61 @@ class OntologyProcessor:
                 # "If none of these apply, use a concise custom name using only one or a couple words."
             )
 
+            #answers = [
+            #    "- Adversarial"
+            #   "- Self-Supervised Classification"
+            #    "- Semi-Supervised Classification"
+            #   "- Supervised Classification"
+            #   "- Unsupervised Classification"
+            #   "- Discrimination"
+            #    "- Generation"
+            #    "- Clustering"
+            #    "- Regression"
+            #]
+            answers = {
+                "adversarial": "Trained using adversarial examples or adversarial objectives.",
+                "self_supervised_classification": "Learns representations using self-supervised objectives for classification.",
+                "semi_supervised_classification": "Performs classification using both labeled and unlabeled data.",
+                "supervised_classification": "Performs classification using labeled training examples.",
+                "unsupervised_classification": "Assigns categories without labeled training examples.",
+                "discrimination": "Distinguishes between real and fake samples or other competing categories.",
+                "generation": "Generates new data such as images, text, or audio.",
+                "clustering": "Groups similar data points without predefined labels.",
+                "regression": "Predicts continuous numerical values."
+            }
+
             prompt = self.build_prompt(
                 task, query, instructions, examples, extra_instructions
             )
 
-            response = self._query_llm(prompt, TaskCharacterizationResponse)
-            if not response:
-                self.logger.warning(
-                    f"No response for task characterization in network {network_name}."
-                )
-                return
+            #text = f"{task}\n{instructions}\n{examples}\nNow, for the following:\n{query}\n "
+            answers = {"answer": {"type":"choice","instructions":"Choose the most appropriate task from this list:\n","criteria": answers}}
+            #print(router.predict(text,answers,model="english"))
+            #input('laya is the best')
 
-            task_type_name = get_sanitized_attr(response, "answer.task_type")
+            if use_llm:
+                response = self._query_llm(prompt, TaskCharacterizationResponse)
+                if not response:
+                    self.logger.warning(
+                        f"No response for task characterization in network {network_name}."
+                    )
+                    return
+                task_type_name = get_sanitized_attr(response, "answer.task_type")
+            else:
+                try:
+                    response = self._query_decision_model(prompt,answers)
+                    self.logger.info(f'answers: {response}')
+                    answer = response['answers']['answer']
+                    #if answer.type == 'choice':
+                    task_type_name = answer['choice']
+                except:
+                    self.logger.warning(
+                        f"No response for task characterization in network {network_name}."
+                    )
+                    return
+
+
+            #task_type_name = get_sanitized_attr(response, "answer.task_type")
             # task_type_def = get_sanitized_attr(response, "answer.task_type.definition")
             # task_type_name = str(response.answer.task_type.name)
             # task_type_def = str(response.answer.task_type.definition)
@@ -1135,15 +1184,15 @@ class OntologyProcessor:
             )
 
             task = """You are a research assistant tasked with identifying neural network architectures and their components from academic papers. 
-For the given paper, analyze the content carefully and precisely to extract the following:\n
-Architecture Name(s): a named model or system composed of one or more subnetworks (e.g., “DeepONet”).\n
-Subnetwork(s): a distinct functional block within an architecture that can be described independently (e.g., generator, encoder, trunk net).\n
-A **subnetwork** is a block that\n
-- Has its **own loss function**, or
-- Is **trained or optimized independently**, or
-- Is explicitly described in the paper as a separate module.\n
-- Should be described with the word 'network' in its name (e.g., 'attention network').\n
-"""
+                For the given paper, analyze the content carefully and precisely to extract the following:\n
+                Architecture Name(s): a named model or system composed of one or more subnetworks (e.g., “DeepONet”).\n
+                Subnetwork(s): a distinct functional block within an architecture that can be described independently (e.g., generator, encoder, trunk net).\n
+                A **subnetwork** is a block that\n
+                - Has its **own loss function**, or
+                - Is **trained or optimized independently**, or
+                - Is explicitly described in the paper as a separate module.\n
+                - Should be described with the word 'network' in its name (e.g., 'attention network').\n
+                """
 
             instructions = (
                 "Return the response in JSON format with the key 'answer'.\n"
@@ -1159,6 +1208,14 @@ A **subnetwork** is a block that\n
                 task, query, instructions, examples, extra_instructions
             )
             response = self._query_llm(prompt, NetworkResponse)
+
+            answers = ['partially','no','yes']
+            answers = {"answer": {"type":"choice","instructions":"Choose the most appropriate answer from this list:\n","criteria": answers}}
+
+            #print(self.query_decision_model(f'Given this prompt: "{prompt}" Is this response correct? "{response}"', answers))
+            print(response)
+            self.logger.info(f'response network: {response}')
+
             if not response or not response.answer.architecture:
                 self.logger.warning(
                     f"No architectures found in ANN '{ann_config_instance_name}'."
@@ -1166,7 +1223,7 @@ A **subnetwork** is a block that\n
                 return
 
             details = response.answer.architecture
-            if not details.subnetworks:
+            if not details.subnetworks: #and len(unused_pt_networks) > 0:
                 self.logger.warning(
                     f"No subnetworks found for ANN '{ann_config_instance_name}'."
                 )
@@ -1200,7 +1257,7 @@ A **subnetwork** is a block that\n
                     )
                     continue
                 unused_subnetwork_names.append(sub_name)
-            if not unused_subnetwork_names:
+            if not unused_subnetwork_names and len(unused_pt_networks) == 0:
                 self.logger.error(
                     f"No subnetwork names found for ANN '{ann_config_instance_name}'."
                 )
@@ -1255,6 +1312,8 @@ A **subnetwork** is a block that\n
                 self._process_parsed_code(parentnetwork_instance, unused_pt_networks)
                 # process parenet network components
                 networks_to_process = [parentnetwork_instance]
+                networks_to_process = [ann_config_instance_name + " network"]
+                #networks_to_process = unused_pt_networks
             elif not unused_subnetwork_names and unused_pt_networks and network_matches:
                 print("case 3")
                 # parse layers into Parent Network
@@ -1561,6 +1620,13 @@ A **subnetwork** is a block that\n
             prompt = self.build_prompt(
                 task, query, instructions, examples, extra_instructions
             )
+
+            router = Router(device='cuda')
+            text = f"Determine if a json object could be generated based on the given details.\n{instructions}\n{examples}\nNow, for the following:\n{query}\n "
+            answers = ['partially','no','yes']
+            answers = {"answer": {"type":"choice","instructions":"Choose the most appropriate task from this list:\n","criteria": answers}}
+            #print(router.predict(text,answers,model="english"))
+
 
             response = self._query_llm(
                 prompt,

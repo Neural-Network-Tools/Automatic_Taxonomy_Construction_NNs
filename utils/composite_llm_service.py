@@ -20,7 +20,7 @@ class CompositeLLMQueryEngine:
 
     def assemble_context(self, chunks: list, token_budget: int) -> str:
         return self.engines[0].assemble_context(chunks, token_budget)
-
+    
     def query_structured(
         self,
         query: str,

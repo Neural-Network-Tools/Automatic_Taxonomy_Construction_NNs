@@ -1,6 +1,27 @@
 import unittest
 import ast
-from code_extractor import CodeProcessor  
+import os
+import tempfile
+from src.code_extraction.code_extractor import _CodeProcessor  
+
+
+def _process(code):
+    """Build a _CodeProcessor for ``code`` and run it over the parsed AST.
+
+    ``_CodeProcessor`` takes the file path because it exec()s the module to build a
+    namespace (used to resolve PyTorch classes), so the snippet is written to a
+    temporary file first.
+    """
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as handle:
+        handle.write(code)
+        path = handle.name
+    try:
+        processor = _CodeProcessor(code, path)
+        processor.visit(ast.parse(code))
+        return processor
+    finally:
+        os.unlink(path)
+
 
 class TestCodeProcessor(unittest.TestCase):
     """
@@ -15,17 +36,18 @@ class TestCodeProcessor(unittest.TestCase):
         """
 
         code = """x = 10\ny = 20\nif __name__ == '__main__':\n\tz = 30\nprint(x)"""
-        processor = CodeProcessor(code)
-        tree = ast.parse(code)
-        processor.visit(tree)
+        processor = _process(code)
         
         global_vars = next((s for s in processor.sections if s["metadata"]["section_header"] == "Global Variables"), None)
         global_other = next((s for s in processor.sections if s["metadata"]["section_header"] == "Global Other") , None)
         self.assertIsNotNone(global_vars)
+        self.assertIsNotNone(global_other)
         self.assertIn("x = 10" , global_vars["page_content"])
         self.assertIn("y = 20" , global_vars["page_content"])
+        # a module-level `if` block is not an assignment, so it is kept in "Global Other"
         self.assertIn("z = 30" , global_other["page_content"])
-        self.assertNotIn("print(x)" , global_other["page_content"] and global_vars["page_content"])
+        self.assertIn("print(x)" , global_other["page_content"])
+        self.assertNotIn("print(x)" , global_vars["page_content"])
     
     def test_function_extraction(self):
         """
@@ -33,9 +55,7 @@ class TestCodeProcessor(unittest.TestCase):
         """
 
         code = """def my_function():\n\tz = 10\n\treturn 42\nx = 30\ndef func():\n\treturn 50"""
-        processor = CodeProcessor(code)
-        tree = ast.parse(code)
-        processor.visit(tree)
+        processor = _process(code)
         
         function_section = next((s for s in processor.sections if s["metadata"]["section_header"] == "my_function"), None)
         self.assertIsNotNone(function_section)
@@ -53,14 +73,20 @@ class TestCodeProcessor(unittest.TestCase):
         """
 
         code = """class MyClass:\n\tdef method_one(self):\n\t\tpass\n\tdef method_two(self):\n\t\tpass\nx = 30"""
-        processor = CodeProcessor(code)
-        tree = ast.parse(code)
-        processor.visit(tree)
+        processor = _process(code)
         
         class_section = next((s for s in processor.sections if s["metadata"]["section_header"] == "MyClass"), None)
         self.assertIsNotNone(class_section)
         self.assertIn("Functions: method_one, method_two", class_section["page_content"])
         self.assertNotIn("x = 30" , class_section["page_content"])
+
+    def test_no_pytorch_model_found(self):
+        """Plain code without an nn.Module subclass yields no extracted models."""
+
+        code = """x = 10"""
+        processor = _process(code)
+        self.assertEqual(processor.pytorch_module_names, [])
+        self.assertIsNone(processor.model_name)
 
     def test_clean_code_lines(self):
         """
@@ -68,8 +94,14 @@ class TestCodeProcessor(unittest.TestCase):
         """
 
         code_lines = ["    def my_function():", "        return 42", ""]
-        processor = CodeProcessor("")
-        cleaned_lines = processor.clean_code_lines(code_lines)
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as handle:
+            handle.write("")
+            path = handle.name
+        try:
+            processor = _CodeProcessor("", path)
+            cleaned_lines = processor.clean_code_lines(code_lines)
+        finally:
+            os.unlink(path)
         self.assertEqual(cleaned_lines, ["\tdef my_function():", "\t\treturn 42"])
         
 if __name__ == '__main__':

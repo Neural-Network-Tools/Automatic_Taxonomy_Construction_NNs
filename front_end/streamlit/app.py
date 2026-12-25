@@ -1,5 +1,6 @@
 import streamlit as st
 from importpage import import_page
+from inventorypage import inventory_page
 from LLMchat import chat_page
 from graphvis import display_graph
 from mcpconnection import mcp_connector
@@ -168,7 +169,7 @@ try:
     </h2>
 """, unsafe_allow_html=True)
     
-    page = st.sidebar.selectbox("Choose an Option", ("🏠 Home", "🤖 Chat with AI", "📥 Import", "🧠 Ontology Graph", "📊 Taxonomy Generator", "MCP"))
+    page = st.sidebar.selectbox("Choose an Option", ("🏠 Home", "🤖 Chat with AI", "📥 Import", "📦 NN Inventory", "🧠 Ontology Graph", "📊 Taxonomy Generator", "MCP"))
 
     # Conditional rendering of pages based on selection
     if page == "🏠 Home":
@@ -177,6 +178,8 @@ try:
         chat_page()
     elif page == "📥 Import":
         import_page()
+    elif page == "📦 NN Inventory":
+        inventory_page()
     elif page == "🧠 Ontology Graph":
         display_graph()
     elif page == "MCP":

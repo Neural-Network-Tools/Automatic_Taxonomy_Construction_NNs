@@ -6,7 +6,10 @@ from typing import List
 import utils.suppress_init # used to suppress some default lib loggings
 from src.pdf_extraction.extract_filter_pdf_to_json import extract_filter_pdf_to_json
 from src.code_extraction.code_extractor import CodeExtractor
-from src.ontology_population.populate_annetto import instantiate_annetto
+from src.ontology_population.populate_annetto import (
+    find_inventory_file,
+    instantiate_annetto,
+)
 from src.ontology_population.initialize_annetto import initialize_annetto
 from src.taxonomy.create_taxonomy import TaxonomyCreator, TaxonomyNode, create_tabular_view_from_faceted_taxonomy, serialize
 from src.taxonomy.criteria import *
@@ -46,18 +49,34 @@ def remove_ann_config_from_user_owl(ann_name: str) -> None:
     owl_file = C.ONTOLOGY.USER_OWL_FILENAME
     ontology = load_annetto_ontology(return_onto_from_path=owl_file)
     with ontology:
-        from utils.owl_utils import get_class_instances
+        from utils.owl_utils import ann_config_matches, get_class_instances
         ann_instances = get_class_instances(ontology.ANNConfiguration)
-        for ann_instance in ann_instances:
-            ann_instance_name = ann_instance.name
-            stripped_ann_instance_name = ann_instance_name.split('_', 1)[1] if '_' in ann_instance_name else ann_instance_name
-            if stripped_ann_instance_name == ann_name:
-                delete_ann_configuration(ontology, ann_instance_name)
-                break
+        # an inventory import can create several ANNConfiguration individuals for
+        # one upload, all sharing the name hash prefix, so remove every match
+        matched = [
+            instance.name
+            for instance in ann_instances
+            if ann_config_matches(instance.name, ann_name)
+        ]
+        for ann_instance_name in matched:
+            delete_ann_configuration(ontology, ann_instance_name)
+        if not matched:
+            logger.warning(
+                f"No ANNConfiguration found for '{ann_name}' in {owl_file}."
+            )
         save_ontology(ontology, owl_file)
         logger.info(f"Removed ANN configuration for {ann_name} from user owl file.")
 
-def main(ann_name: str, ann_path: str, use_user_owl: bool = True, test_input_ontology_filepath: str = None, test_output_ontology_filepath: str = None) -> str:
+
+def _has_inventory_json(ann_path: str) -> bool:
+    """True when *ann_path* holds a Neural Network Inventory JSON.
+
+    :param ann_path: the directory of uploaded files for one architecture
+    """
+    return find_inventory_file(ann_path) is not None
+
+
+def main(ann_name: str, ann_path: str, use_user_owl: bool = True, test_input_ontology_filepath: str = None, test_output_ontology_filepath: str = None, prune_plumbing: bool = False) -> str:
     """
     Main function to run the Annett-o pipeline.
 
@@ -66,6 +85,9 @@ def main(ann_name: str, ann_path: str, use_user_owl: bool = True, test_input_ont
     :param output_ontology_filepath: The path to save the output ontology file, if you pass this, 
                                      it will overwrite the user onto file (lukas pls dont pass anything for this param, use the user_owl bool)
     :param use_user_owl: Whether to use the user-appended ontology or the pre-made stable ontology.
+    :param prune_plumbing: Inventory imports only - opt in to dropping shape/index/mask
+                           graph ops and bridging over them. Default False keeps every
+                           graph op, matching the PyTorch fx and ONNX extraction paths.
     """
     if ann_path.endswith(".zip"):
         from scripts.unzip_clean_repo import unzip_and_clean_repo
@@ -90,7 +112,15 @@ def main(ann_name: str, ann_path: str, use_user_owl: bool = True, test_input_ont
     # Check if the ann_path has pdfs
     ann_pdfs = glob.glob(os.path.join(ann_path,"*.pdf"))
     if not ann_pdfs:
-        logger.error(f"No PDF files found in {ann_path}.")
+        # A Neural Network Inventory capture needs neither a PDF nor code files,
+        # so its absence is only an error for the code/paper extraction paths.
+        if _has_inventory_json(ann_path):
+            logger.info(
+                f"No PDF files found in {ann_path}, but a Neural Network Inventory "
+                "is present - continuing without a paper."
+            )
+        else:
+            logger.error(f"No PDF files found in {ann_path}.")
         #raise PDFError(
         #message="No PDFs provided. Please provide a PDF.",
         #code="PDF_NOT_FOUND",
@@ -113,10 +143,16 @@ def main(ann_name: str, ann_path: str, use_user_owl: bool = True, test_input_ont
 
     # # Extract code (give file path, glob is processed in the function), if any
     pytorch_module_names: List[str] = []
-    process_code = CodeExtractor()
-    process_code.process_code_file(ann_path)
-    pytorch_module_names = process_code.pytorch_module_names
-    logger.info(f"Extracted code from to JSON.")
+    if _has_inventory_json(ann_path):
+        logger.info(
+            "Neural Network Inventory detected - skipping code extraction "
+            "(topology and parameters come from the capture)."
+        )
+    else:
+        process_code = CodeExtractor()
+        process_code.process_code_file(ann_path)
+        pytorch_module_names = process_code.pytorch_module_names
+        logger.info(f"Extracted code from to JSON.")
 
     # # # insert model into db 
     # # # NOTE: This is for Chase
@@ -151,7 +187,14 @@ def main(ann_name: str, ann_path: str, use_user_owl: bool = True, test_input_ont
     logger.info("Initialized Annett-o ontology.")
 
     # Instantiate Annett-o
-    instantiate_annetto(ann_name, ann_path, input_ontology, output_ontology_filepath, pytorch_module_names)
+    instantiate_annetto(
+        ann_name,
+        ann_path,
+        input_ontology,
+        output_ontology_filepath,
+        pytorch_module_names,
+        prune_plumbing=prune_plumbing,
+    )
     logger.info("Instantiated Annett-o ontology.")
 
     # Define split criteria via llm

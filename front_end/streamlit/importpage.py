@@ -9,6 +9,15 @@ from utils.logger_util import get_logger
 from utils.huggingface_utils import get_model, download_model_and_make_source_code, get_models
 from neo4j_connection import get_neo4j_credentials, get_driver
 
+# upload / ontology / Neo4j plumbing is shared with the NN Inventory page
+from _import_common import (
+    USER_INPUT_DIR,
+    handle_file,
+    import_ontology_to_neo4j,
+    render_uploaded_archives,
+    show_error,
+)
+
 logger = get_logger("importpage", max_logs=3)
 ITEMS_PER_PAGE = 5
 
@@ -19,73 +28,6 @@ st.session_state.first_import = True
 if "page_number" not in st.session_state:
     st.session_state.page_number = 0
 
-def show_error(e):
-    try:
-        logger.error(f"Custom exception occurred", exc_info=True)
-        error_data = e.to_dict() if hasattr(e, "to_dict") else {"message": "An unexpected error occurred during the process. Please try again."}
-        st.error(f"{error_data.get('message')}")
-        # if error_data.get("context"):
-        #     st.caption(f"Context: {error_data['context']}")
-        # if error_data.get("code"):
-        #     st.caption(f"Error Code: {error_data['code']}")
-    except Exception as e:
-        logger.error(f"ERROR: {e}",exc_info=True)
-        st.error(f"An unexpected error occurred. Please try again later. 🚨")
-
-
-def import_ontology_to_neo4j():
-    try:
-
-        
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        file_path = os.path.join(base_dir, "../../data/userinput/user_owl.owl")
-        file_path = os.path.normpath(file_path)
-        
-        driver = get_driver()
-
-        def queryNeo4j(driver, query):
-            """Runs a single Cypher query."""
-            with driver.session() as session:
-                try:
-                    session.run(query)
-                except Exception as e:
-                    logger.error(f"ERROR: {e}", exc_info=True)
-
-        importQuery = f'CALL n10s.rdf.import.fetch("file://{file_path}", "RDF/XML");'
-        queryNeo4j(driver, "MATCH(n) DETACH DELETE n;")
-        queryNeo4j(driver, "DROP CONSTRAINT n10s_unique_uri;")
-        queryNeo4j(driver, "CREATE CONSTRAINT n10s_unique_uri FOR (r:Resource) REQUIRE r.uri IS UNIQUE;")
-        queryNeo4j(driver, "CALL n10s.graphconfig.init({handleVocabUris: \"SHORTEN\", keepLangTag: false, handleMultival: \"ARRAY\"});")
-        queryNeo4j(driver, importQuery)
-        queryNeo4j(driver, """
-        MATCH (n)
-        WHERE n.uri IS NOT NULL
-        SET n.display_name = n.uri  
-        """)
-        queryNeo4j(driver, """
-        MATCH (n)
-        WHERE n.display_name STARTS WITH 'http://w3id.org/annett-o/'
-        SET n.display_name = replace(n.display_name, 'http://w3id.org/annett-o/', '');
-        """)
-        queryNeo4j(driver, """
-        MATCH (n)
-        WHERE n.display_name IS NOT NULL
-        SET n.display_name = reduce(s = '', x IN tail(split(n.display_name, '_')) | s + (CASE WHEN s = '' THEN '' ELSE '_' END) + x)
-    """)
-        queryNeo4j(driver, """
-        MATCH ()-[r]->()
-        SET r.display_name = type(r)
-    """)
-        queryNeo4j(driver, """
-        MATCH (a)-[r]->(b)
-        WHERE r.display_name IS NOT NULL
-        SET r.display_name = REPLACE(r.display_name, 'ns0__', '')
-    """)
-        
-    except Exception as e:
-        logger.error(f"ERROR: {e}", exc_info=True)
-        st.error(f"An unexpected error occurred. Please try again later. 🚨")
-         
 def import_page():
     try:
         import time
@@ -101,18 +43,7 @@ def import_page():
         else:
             st.write("Please enter a neural network architecture.")
 
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        user_data_dir = os.path.join(script_dir, "../../data/userinput")
-
-        def handle_file(uploaded_file, save_path):
-            file_path = os.path.join(save_path, uploaded_file.name)
-            print(uploaded_file)
-            with open(file_path, 'wb') as f:
-                f.write(uploaded_file.getvalue())
-            success_placeholder = st.empty()
-            success_placeholder.success(f"{uploaded_file.name} saved!")
-            time.sleep(2)
-            success_placeholder.empty()
+        user_data_dir = USER_INPUT_DIR
 
         st.markdown("<h1 style='font-family: Arial, sans-serif; color: #fb8c00;'>Upload</h1>", unsafe_allow_html=True)
         
@@ -228,53 +159,15 @@ def import_page():
                                 info_placeholder.empty()
                                 st.success("Ontology successfully imported into Neo4j!")
 
-        st.markdown("<h1 style='font-family: Arial, sans-serif; color: #fb8c00;'>View Uploaded Files</h1>", unsafe_allow_html=True)
+        def _delete_ontology_for(arch: str) -> None:
+            remove_ann_config_from_user_owl(arch)
+            import_ontology_to_neo4j()
 
-
-        if os.path.exists(user_data_dir):
-            arch_dirs = sorted([d for d in os.listdir(user_data_dir) if os.path.isdir(os.path.join(user_data_dir, d))])
-            if arch_dirs:
-                for arch in arch_dirs:
-                    arch_path = os.path.join(user_data_dir, arch)
-
-                    with st.expander(f"📁 {arch}"):
-                        files = os.listdir(arch_path)
-                        if files:
-                            for file in files:
-                                file_path = os.path.join(arch_path, file)
-                                file_mod_time = time.ctime(os.path.getmtime(file_path))
-
-                                col1, col2, col3, col4 = st.columns([1, 3, 1, 2])
-
-                                with col1:
-                                    st.markdown(f"- **{file}**")
-                                    st.caption(f"Uploaded: {file_mod_time}")
-
-                                with col3:
-                                    if st.button(f"🗑️ Delete {file}", key=f"delete_{arch}_{file}"):
-                                        try:
-                                            remove_ann_config_from_user_owl(arch)
-                                            import_ontology_to_neo4j()
-                                        except Exception:
-                                            logger.error(f"ERROR: {e}", exc_info=True)
-                                        os.remove(file_path)
-                                        st.success(f"Deleted `{file}` from `{arch}`")
-                                        st.rerun()
-                        else:
-                            st.write("No files uploaded yet.")
-
-                        if st.button(f"🧹 Delete entire `{arch}` folder", key=f"delete_folder_{arch}"):
-                            try:
-                                remove_ann_config_from_user_owl(arch)
-                            except Exception as e:
-                                logger.error(f"ERROR: {e}", exc_info=True)
-                            shutil.rmtree(arch_path)
-                            st.success(f"Deleted entire architecture folder: `{arch}`")
-                            st.rerun()
-            else:
-                st.info("No architectures found yet.")
-        else:
-            st.warning("User input directory does not exist.")
+        render_uploaded_archives(
+            user_data_dir,
+            on_delete_file=lambda arch, file_path: _delete_ontology_for(arch),
+            on_delete_folder=_delete_ontology_for,
+        )
     except Exception as e:
         logger.error(f"ERROR: {e}", exc_info=True)
         st.error(f"An unexpected error occurred. Please try again later. 🚨")

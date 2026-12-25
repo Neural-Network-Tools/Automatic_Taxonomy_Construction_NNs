@@ -2,3 +2,6 @@ pydantic
 owlready2
 rapidfuzz
 psycopg2-binary
+# Used by the Neural Network Inventory importer to validate input JSON against
+# nn_inventory_schema.json (validation is skipped automatically if unavailable).
+jsonschema

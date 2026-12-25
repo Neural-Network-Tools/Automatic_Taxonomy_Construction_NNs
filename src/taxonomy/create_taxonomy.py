@@ -31,8 +31,10 @@ from src.taxonomy.visualizeutils import visualizeTaxonomy
 from src.taxonomy.clustering import kmeans_clustering,agglomerative_clustering
 from src.taxonomy.criteria import *
 
-from src.graph_extraction.graphautoencoder.owlinference import get_embedding
-from src.graph_extraction.graphautoencoder.model import GraphAutoencoder,GraphBertAutoencoder
+# The graph-autoencoder stack (torch / torch_geometric) is only needed by the
+# "graph" clustering backend below, and torch_geometric does not import against
+# every torch release (e.g. torch >= 2.16 drops torch.jit.script). Import it
+# lazily in _load_graph_embeddings() so importing this module never requires it.
 
 from src.taxonomy.querybuilder import * 
 
@@ -42,6 +44,19 @@ from src.taxonomy.utils_tabular import create_tabular_view_from_faceted_taxonomy
 # Set up logging @ STREAM level
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
+
+
+def _load_graph_embeddings(ontology):
+    """Import the graph autoencoder on demand and return the per-ANN embeddings.
+
+    This import is deliberately lazy: ``torch_geometric`` only imports against a
+    matching ``torch`` build, and the rest of the taxonomy subsystem works fine
+    without the graph-encoder stack. Callers using the ``graph`` clustering
+    backend still get a clear ImportError if the optional stack is missing.
+    """
+    from src.graph_extraction.graphautoencoder.owlinference import get_embedding
+
+    return get_embedding(ontology)
 
 
 def querytacular(search, ontology):
@@ -667,7 +682,7 @@ class TaxonomyCreator:
             print(clusterop.Type)
             if clusterop.Type != None and 'graph' in clusterop.Type.Name: 
 
-                embedding_vecs = get_embedding(ontology)
+                embedding_vecs = _load_graph_embeddings(ontology)
                 
                 # converting to hash types -- #TODO should probably make a class to contain these
                 outvecs = [ {'type': ann_config.name, 'value': float(embedding_vecs[ann_config.name]), 'name': ann_config.name, 'found': True} for ann_config in ann_configurations]

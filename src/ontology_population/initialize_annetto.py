@@ -13,6 +13,76 @@ def add_total_network_params(ontology: Ontology , logger=None) -> None:
         if logger:
             logger.error(f"Could not instantiate data property total_network_params")
 
+
+# Capture metadata from the "Neural Network Inventory" JSON schema is mapped onto
+# existing annett-o classes instead of introducing new ones, so the ontology stays
+# comparable with the paper/code-driven population path.
+# See src/ontology_population/inventory_models.py for the source of each value.
+INVENTORY_NETWORK_STRING_PROPS = [
+    "modelLibrary",
+    "modelType",
+    "torchVersion",
+    "captureKey",
+    "graphType",
+    "captureDevice",
+    "captureIdentity",
+    "captureSource",
+    "captureRevision",
+    "captureTask",
+    "tensorScope",
+]
+INVENTORY_NETWORK_INT_PROPS = ["numModules", "numBuffers", "checkpointBytes"]
+INVENTORY_NETWORK_BOOL_PROPS = [
+    "architectureOnly",
+    "weightsMaterialized",
+    "parameterCountKnown",
+    "trainingMode",
+]
+INVENTORY_LAYER_PROPS = {
+    "layerParamCount": int,
+    "layerFxType": str,
+    "layerTarget": str,
+    "layerDtype": str,
+    "layerInputShape": str,
+    "layerOutputShape": str,
+    "layerParameterNames": str,
+    "layerBufferRefs": str,
+}
+
+
+def add_inventory_network_properties(ontology: Ontology, logger=None) -> None:
+    """Add Network-level data properties carrying inventory capture/provenance data."""
+    properties = (
+        [(name, str) for name in INVENTORY_NETWORK_STRING_PROPS]
+        + [(name, int) for name in INVENTORY_NETWORK_INT_PROPS]
+        + [(name, bool) for name in INVENTORY_NETWORK_BOOL_PROPS]
+    )
+    for name, range_type in properties:
+        try:
+            create_class_data_property(ontology, name, ontology.Network, range_type, True)
+            if logger:
+                logger.info(f"Network data property '{name}' added successfully.")
+        except Exception as e:
+            if logger:
+                logger.error(
+                    f"Could not instantiate Network data property '{name}': {e}"
+                )
+
+
+def add_inventory_layer_properties(ontology: Ontology, logger=None) -> None:
+    """Add Layer-level data properties derived from modules, params and buffers."""
+    for name, range_type in INVENTORY_LAYER_PROPS.items():
+        try:
+            create_class_data_property(ontology, name, ontology.Layer, range_type)
+            if logger:
+                logger.info(f"Layer data property '{name}' added successfully.")
+        except Exception as e:
+            if logger:
+                logger.error(
+                    f"Could not instantiate Layer data property '{name}': {e}"
+                )
+
+
 def add_has_weight_initialization(ontology: Ontology, logger=None) -> None:
     try:
         create_class_object_property(
@@ -167,6 +237,8 @@ def initialize_annetto(ontology: Ontology, logger=None) -> None:
         un_functional_activation_function(ontology, logger)
         subclass_network_with_parent(ontology, logger)
         add_total_network_params(ontology , logger)
+        add_inventory_network_properties(ontology, logger)
+        add_inventory_layer_properties(ontology, logger)
         # Add any other initialization steps here
         if logger:
             logger.info("Ontology initialized successfully.")

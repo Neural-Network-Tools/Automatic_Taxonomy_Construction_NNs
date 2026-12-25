@@ -1,3 +1,4 @@
 dataframe_image
 torch_geometric
-jinja2==3.1.2
+# pandas >= 3 needs jinja2 >= 3.1.6 for DataFrame.style, which dataframe_image imports
+jinja2>=3.1.6

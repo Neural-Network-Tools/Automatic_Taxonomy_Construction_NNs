@@ -1,9 +1,10 @@
 import hashlib
 import os
+import re
 import time
 import json
 import glob
-from typing import Dict, Any, Union, List, Optional
+from typing import Dict, Any, Union, List, Optional, Tuple
 import warnings
 from builtins import TypeError
 from rapidfuzz import process, fuzz
@@ -32,10 +33,107 @@ from utils.owl_utils import (
     entitiy_exists,
     assign_object_property_relationship,
 )
+from src.ontology_population.inventory_models import (
+    Inventory,
+    InventoryEntry,
+    buffer_summary,
+    entry_graphs,
+    entry_parameter_count,
+    load_inventory,
+    looks_like_inventory,
+    module_param_summary,
+    to_parsed_code,
+    validate_inventory,
+)
 from laya import Router
 
 global logger
 logger = get_logger("instantiate_annetto")
+
+# ranking of how strongly an inventory entry matches the requested ANN name
+MATCH_EXACT = 3
+MATCH_SUBSTRING = 2
+MATCH_FUZZY = 1
+MATCH_NONE = 0
+
+
+def _entry_match_rank(name: str, key: str, entry_name: str) -> int:
+    """How well *name* identifies one inventory entry (key and/or entry name).
+
+    The front end lets a user type a free-text architecture name, while inventory
+    keys are capture ids such as
+    ``'huggingface_CIDAS_clipseg-rd64-refined_c5c0d0ecd92e18fe'``. Requiring an
+    exact match made such uploads import nothing at all, so partial matches are
+    accepted here and ranked instead.
+
+    :param name: requested ANN name (already lowercased/stripped)
+    :param key: the inventory mapping key for this entry
+    :param entry_name: the entry's own ``name`` field
+    :return: one of MATCH_EXACT / MATCH_SUBSTRING / MATCH_FUZZY / MATCH_NONE
+    """
+    if not name:
+        return MATCH_EXACT
+    candidates = [key.lower(), (entry_name or "").lower()]
+    if name in candidates:
+        return MATCH_EXACT
+    if any(name in candidate or candidate in name for candidate in candidates):
+        return MATCH_SUBSTRING
+    best = fuzz.ratio(name, max(candidates, key=lambda c: fuzz.ratio(name, c)))
+    return MATCH_FUZZY if best >= 75 else MATCH_NONE
+
+
+def find_inventory_file(ann_path: str) -> Optional[str]:
+    """
+    Locate a "Neural Network Inventory" JSON file inside a directory.
+
+    :param ann_path: directory to search
+    :return: path to the inventory JSON, or None when absent
+    """
+    for candidate in sorted(glob.glob(f"{ann_path}/*.json")):
+        try:
+            with open(candidate, "r", encoding="utf-8") as handle:
+                if looks_like_inventory(json.load(handle)):
+                    return candidate
+        except Exception:
+            continue
+    return None
+
+
+def _select_inventory_entries(
+    inventory: Dict[str, InventoryEntry], ann_config_name: str
+) -> List[Tuple[str, InventoryEntry]]:
+    """Pick the inventory entries to import for a requested ANN name.
+
+    Empty name -> every entry. Otherwise the best-matching rank is kept, so a
+    name matching several entries imports all of them and a name matching none
+    imports everything (loudly) instead of producing an empty ontology.
+
+    :param inventory: validated inventory mapping
+    :param ann_config_name: requested ANN name (may be empty)
+    :return: list of (key, entry) pairs to import
+    """
+    items = list(inventory.items())
+    if not ann_config_name:
+        return items
+
+    ranked = {
+        key: _entry_match_rank(ann_config_name, key, entry.name) for key, entry in items
+    }
+    best = max(ranked.values())
+    if best == MATCH_NONE:
+        logger.warning(
+            f"No inventory entry matches '{ann_config_name}'. Available entries: "
+            f"{', '.join(key for key, _ in items)}. Importing all of them."
+        )
+        return items
+    selected = [item for item in items if ranked[item[0]] == best]
+    if best == MATCH_FUZZY:
+        logger.info(
+            f"Matched inventory entries {', '.join(k for k, _ in selected)} to "
+            f"'{ann_config_name}' by fuzzy name similarity."
+        )
+    return selected
+
 
 class OntologyProcessor:
     """
@@ -49,6 +147,10 @@ class OntologyProcessor:
         ontology: Ontology,
         ontology_output_filepath: str = C.ONTOLOGY.TEST_ONTOLOGY_PATH,
         pt_network_names: List[str]=[],
+        use_llm_generation: Optional[bool] = None,
+        inventory: Optional[Union[str, Dict[str, Any]]] = None,
+        use_decision_model: bool = True,
+        prune_plumbing: bool = False,
     ) -> None:
         """
         Initialize the OntologyProcessor class.
@@ -57,6 +159,17 @@ class OntologyProcessor:
             ann_config_name (str): The name of the ANN configuration.
             ontology (str): The ontology.
             ontology_output_filepath (str): The .owl path to save the ontology file.
+            inventory (str | dict): Optional "Neural Network Inventory" source: a
+                path to an inventory JSON (or a directory containing one) or an
+                already-validated inventory dict. When an inventory is supplied -
+                or discovered inside ann_path - the ontology is populated from
+                db_data.network / db_data.graph instead of *code_*.json files.
+            use_decision_model (bool): Whether the laya decision model may be
+                queried (task characterization). Set False for fully offline runs.
+            prune_plumbing (bool): Opt in to ignoring shape/index/mask graph ops
+                (SKIPPED_OPS) and bridging the layer chain over them. Default
+                False keeps every graph op as a layer, matching the PyTorch fx
+                and ONNX extraction paths.
         """
         self.logger = logger
         if not isinstance(ann_config_name, str):
@@ -114,6 +227,28 @@ class OntologyProcessor:
         self.llm_cache: Dict[str, Any] = {}
         self.ann_config_hash = self._generate_hash(self.ann_config_name)
         self.pt_network_names = pt_network_names
+        # None -> auto-detect in run() based on whether paper (pdf) docs exist.
+        # True  -> always use the generation LLM (paper-driven extraction).
+        # False -> code/graph-only mode: skip generation passes, keep the laya
+        #          decision-model path, build everything from parsed code.
+        self.use_llm_generation = use_llm_generation
+        self.use_decision_model = use_decision_model
+        # True -> drop shape/index/mask plumbing ops and bridge over them.
+        # Default False keeps them, like the fx / ONNX parsed-code graphs.
+        self.prune_plumbing = prune_plumbing
+
+        # Optional "Neural Network Inventory" source (path to JSON / directory, or
+        # an already validated inventory dict). run() switches to the inventory
+        # population path when one is available.
+        self.inventory: Optional[Inventory] = None
+        if isinstance(inventory, dict):
+            first_value = next(iter(inventory.values()), None)
+            if isinstance(first_value, InventoryEntry):
+                self.inventory = inventory  # type: ignore[assignment]
+            else:
+                self.inventory = validate_inventory(inventory)
+        elif isinstance(inventory, str):
+            self.inventory = load_inventory(inventory)
 
     def _generate_hash(self, str: str) -> str:
         """
@@ -129,7 +264,11 @@ class OntologyProcessor:
             return str
 
     def _format_instance_name(self, instance_name: str) -> str:
-        return f"{self.ann_config_hash}_{instance_name.replace(' ', '-').lower()}"
+        # inventory keys/capture ids can contain '/', ':' or long hashes, which
+        # would break the generated IRIs - keep name-safe characters only.
+        sanitized = re.sub(r"[^0-9a-zA-Z_.-]+", "-", str(instance_name)).strip("-")
+        sanitized = re.sub(r"-{2,}", "-", sanitized).lower()
+        return f"{self.ann_config_hash}_{sanitized or 'network'}"
 
     def _unformat_instance_name(self, instance_name: str) -> str:
         parts = instance_name.split("_", 1)
@@ -275,6 +414,16 @@ class OntologyProcessor:
             f"Linked '{instance.name}' with data property '{data_property.name}'."
         )
 
+    def _get_data_property(self, property_name: str) -> Optional[DataPropertyClass]:
+        """
+        Return an existing DataProperty by name, or None when it is absent.
+
+        owlready2 returns None (instead of raising) for unknown entity names, so
+        the usual entitiy_exists()/hasattr() checks cannot be trusted here.
+        """
+        prop = getattr(self.ontology, property_name, None)
+        return prop if isinstance(prop, DataPropertyClass) else None
+
     def _add_source_data_property(self, instance: Thing, source: str) -> None:
         """
         Add a source data property to an instance.
@@ -315,6 +464,11 @@ class OntologyProcessor:
     def _query_decision_model(self,
                              prompt: str,
                              answers: List[str]|Dict):
+            if not self.use_decision_model:
+                self.logger.info(
+                    "Decision-model query skipped (use_decision_model=False)."
+                )
+                return None
             return query_decision_model(self.ann_config_name,prompt,answers)
 
     def _query_llm(
@@ -373,6 +527,13 @@ class OntologyProcessor:
 
     def _process_objective_functions(self, network_instance: Thing) -> None:
         network_name = self._unformat_instance_name(network_instance.name)
+
+        if not self.use_llm_generation:
+            self.logger.info(
+                f"Skipping objective-function extraction for network "
+                f"'{network_name}' (code-only mode, no paper docs)."
+            )
+            return
 
         # Define examples using defintions
         examples = (
@@ -557,10 +718,15 @@ class OntologyProcessor:
             if module_names: # PyTorch only
                 for module in module_names:
                     json_files.extend(glob.glob(f"{self.ann_path}/*{module}*.json"))
-
                     if not json_files:
-                        self.logger.error(f"Could not find module name {module} in {self.ann_path}")
-            else:
+                        self.logger.warning(
+                            f"Could not find module name {module} in {self.ann_path}"
+                        )
+
+            # Fall back to every parsed-code graph in the directory when the
+            # module-name search matched nothing (e.g. the graph file is named
+            # after the file, not the module).
+            if not json_files:
                 json_files.extend(glob.glob(f"{self.ann_path}/**/*torch*.json" , recursive=True))
                 json_files.extend(glob.glob(f"{self.ann_path}/**/*pb*.json" , recursive=True))
                 json_files.extend(glob.glob(f"{self.ann_path}/**/*onnx*.json" , recursive=True))
@@ -568,6 +734,55 @@ class OntologyProcessor:
             if not json_files:
                 self.logger.error(f"No relevant JSON files (parsed code) found {module_names}, {self.ann_path}")
                 return
+
+            for file in json_files:
+                with open(file, "r") as f:
+                    network_data: dict = json.load(f)
+
+                nodes = network_data.get("graph", {}).get("node", [])
+                if not nodes:
+                    warnings.warn("No parsed code available for given network")
+                    continue
+
+                self._process_layer_nodes(
+                    network_instance,
+                    nodes,
+                    network_data.get("total_num_params"),
+                    actfunc_flag,
+                )
+
+            self.logger.info(f"Layers of {self.ann_config_name} processed & instantiated in ontology")
+        except Exception as e:
+            self.logger.error(f"Error processing parsed code for {self.ann_config_name}: {e}" , exc_info=True)
+
+    def _process_layer_nodes(
+        self,
+        network_instance: Thing,
+        nodes: List[dict],
+        total_num_params: Optional[int] = None,
+        actfunc_flag: bool = True,
+    ) -> dict:
+        """
+        Instantiate the layers of a network from a list of parsed-code node dicts.
+
+        Shared by the *code_*.json pipeline (_process_parsed_code) and the
+        "Neural Network Inventory" importer (_process_inventory_entry), which
+        adapts db_data.graph / db_data.network into this same node format.
+
+        A node may carry an optional 'layer_hint' naming an existing annett-o
+        Layer subclass (e.g. 'FullyConnectedLayer'); hints bypass the fuzzy type
+        matcher, which otherwise maps e.g. 'Linear' onto an ActivationFunction.
+
+        :param network_instance: the network instance to attach layers to
+        :param nodes: list of node dicts with name/op_type/input/output/num_params
+        :param total_num_params: (Optional) total parameter count for the network
+        :param actfunc_flag: (Default=True) treat activation functions as layers
+        :return: dict mapping node name -> {"instance": Thing, "layer_type": str}
+        """
+        try:
+            if total_num_params:
+                self._link_data_property(network_instance , self.ontology.total_network_params , total_num_params)
+                self.logger.info(f"Instantiated network {network_instance} with total number of parameters {total_num_params}")
 
             # fetch ontology subclasses
             actlayer_subclasses: list = []
@@ -579,23 +794,8 @@ class OntologyProcessor:
             pooling_subclasses: list = get_all_subclasses(self.ontology.PoolingLayer)
             norm_subclasses: list = get_all_subclasses(self.ontology.BatchNormLayer)
 
-            for file in json_files:
-                with open(file, "r") as f:
-                    network_data: dict = json.load(f)
-
-                nodes = network_data.get("graph", {}).get("node", [])
-                if nodes is None:
-                    warnings.warn("No parsed code available for given network")
-
-                total_num_params: int = network_data.get("total_num_params")
-                if total_num_params:
-                    self._link_data_property(network_instance , self.ontology.total_network_params , total_num_params)
-                    self.logger.info(f"Instantiated network {network_instance} with total number of parameters {total_num_params}")
-
-                name_to_instance: dict = { # invoke fewer ontology calls
-                    "instance": None,
-                    "type": None
-                }
+            name_to_instance: dict = {}
+            if nodes:
                 for layer in nodes:
                     layer_name = layer.get("name")
 
@@ -629,6 +829,39 @@ class OntologyProcessor:
                     best_norm_match = self._fuzzy_match_list(
                         layer_type, known_norm, score
                     )
+
+                    # Optional explicit subclass from the inventory adapter (e.g.
+                    # 'FullyConnectedLayer' for nn.Linear) - bypasses the fuzzy
+                    # matcher so weights-carrying ops are never read as activations.
+                    layer_hint = layer.get("layer_hint")
+                    if layer_hint:
+                        try:
+                            hint_cls = getattr(self.ontology, layer_hint, None)
+                            if not isinstance(hint_cls, ThingClass):
+                                hint_cls = create_subclass(
+                                    self.ontology, layer_hint, self.ontology.Layer
+                                )
+                                layer_subclasses.append(hint_cls)
+                            hint_instance = self._instantiate_and_format_class(
+                                hint_cls, layer_name
+                            )
+                            self._link_instances(
+                                network_instance, hint_instance, self.ontology.hasLayer
+                            )
+                            if layer_params:
+                                self._link_data_property(
+                                    hint_instance, self.ontology.layer_num_units, layer_params
+                                )
+                            name_to_instance[layer_name] = {
+                                "instance": hint_instance,
+                                "layer_type": layer_hint,
+                            }
+                        except Exception as e:
+                            self.logger.error(
+                                f"Error instantiating hinted layer {layer_name}: {e}",
+                                exc_info=True,
+                            )
+                        continue
 
                     # check if special layer type, else treated as normal layer
                     if best_actfunc_match:
@@ -726,7 +959,13 @@ class OntologyProcessor:
                         except Exception as e:
                             self.logger.error(f"Error instantiating layer {layer_name}: {e}")
 
-                # second run for instantiating next, prev (skip and find next/prev for non-layers if actfunc_flag is set False)
+                # store per-layer capture metadata (fx type, target, shapes, dtypes)
+                for layer in nodes:
+                    record = name_to_instance.get(layer.get("name"))
+                    if record:
+                        self._add_layer_capture_properties(record.get("instance"), layer)
+
+            # second run for instantiating next, prev (skip and find next/prev for non-layers if actfunc_flag is set False)
                 for layer in nodes:
                     layer_name = layer.get('name')
 
@@ -794,9 +1033,373 @@ class OntologyProcessor:
                         self._link_instances(layer_instance , next_layer_instance , self.ontology.nextLayer)
                         self.logger.info(f"Next layer {next} instantiated for {layer_name}")
 
-                self.logger.info(f"Layers of {self.ann_config_name} processed & instantiated in ontology")
+            self.logger.info(f"Layers of {self.ann_config_name} processed & instantiated in ontology")
+            return name_to_instance
         except Exception as e:
             self.logger.error(f"Error processing parsed code for {self.ann_config_name}: {e}" , exc_info=True)
+            return {}
+
+    def _add_layer_capture_properties(self, instance: Optional[Thing], node: dict) -> None:
+        """
+        Attach inventory-derived capture metadata (fx type, target, shapes, dtypes,
+        parameter and buffer names) to a layer instance as data properties.
+
+        No-op for plain *code_*.json nodes, which carry none of these keys.
+
+        :param instance: the layer instance (may be None when instantiation failed)
+        :param node: the parsed-code node dict the instance was created from
+        """
+        if not isinstance(instance, Thing):
+            return
+        try:
+            output_shapes = node.get("output_shapes") or []
+            values = {
+                "layerFxType": node.get("fx_type"),
+                "layerTarget": node.get("target"),
+                "layerDtype": ",".join(node.get("dtypes") or []) or None,
+                "layerInputShape": json.dumps(node["input_shape"]) if node.get("input_shape") else None,
+                # the tensor produced by this layer; falls back to successor shapes
+                "layerOutputShape": json.dumps(node["output_shape"])
+                if node.get("output_shape")
+                else (json.dumps(output_shapes) if output_shapes else None),
+                "layerParameterNames": ",".join(node.get("parameter_names") or []) or None,
+                "layerBufferRefs": ",".join(node.get("buffer_refs") or []) or None,
+            }
+            if node.get("num_params") is not None:
+                values["layerParamCount"] = int(node["num_params"])
+
+            for name, value in values.items():
+                if value is None:
+                    continue
+                prop = self._get_data_property(name)
+                if prop is not None:
+                    self._link_data_property(instance, prop, value)
+        except Exception as e:
+            self.logger.error(
+                f"Error adding capture properties to layer {instance.name}: {e}",
+                exc_info=True,
+            )
+
+    def _process_layer_parameter_properties(
+        self, name_to_instance: dict, entry: InventoryEntry, nodes: Optional[List[dict]] = None
+    ) -> None:
+        """
+        Attach module-level parameter rollups (count, dtypes, parameter names) to
+        the layer instances of an inventory entry.
+
+        :param name_to_instance: mapping returned by _process_layer_nodes
+        :param entry: the inventory entry the layers were built from
+        :param nodes: adapted parsed-code nodes, used to resolve owning modules
+        """
+        try:
+            summary = module_param_summary(entry.db_data)
+            targets = {
+                node.name: node.target
+                for graph in entry_graphs(entry)
+                for node in graph.nodes
+            }
+            module_by_name = {
+                node.get("name"): node.get("module_name") for node in (nodes or [])
+            }
+            for layer_name, record in name_to_instance.items():
+                instance = record.get("instance")
+                if not isinstance(instance, Thing):
+                    continue
+                candidates = [
+                    module_by_name.get(layer_name),
+                    targets.get(layer_name),
+                    layer_name,
+                ]
+                info = None
+                for candidate in candidates:
+                    if not candidate:
+                        continue
+                    info = summary.get(candidate) or summary.get(
+                        candidate.split(".")[-1]
+                    )
+                    if info:
+                        break
+                if not info:
+                    continue
+                prop = self._get_data_property("layerParamCount")
+                if prop is not None:
+                    self._link_data_property(instance, prop, int(info["count"]))
+                if info["names"]:
+                    prop = self._get_data_property("layerParameterNames")
+                    if prop is not None:
+                        self._link_data_property(
+                            instance, prop, ",".join(info["names"])
+                        )
+        except Exception as e:
+            self.logger.error(
+                f"Error attaching inventory parameter properties: {e}", exc_info=True
+            )
+
+    def _process_inventory_io_layers(
+        self, network_instance: Thing, parsed: dict, name_to_instance: dict
+    ) -> None:
+        """
+        Instantiate annett-o InputLayer / OutputLayer individuals from the captured
+        graph signature and link them with hasInputLayer / hasOutputLayer.
+
+        When the signature names a node that already became a layer (e.g. the
+        final ``nn.Linear`` of a torch.export capture), the InputLayer /
+        OutputLayer class is added to that individual instead of creating a
+        duplicate.
+
+        :param network_instance: the Network instance being populated
+        :param parsed: parsed-code dict produced by the inventory adapter
+        :param name_to_instance: mapping returned by _process_layer_nodes (extended in place)
+        """
+        signature = parsed.get("graph_signature") or {}
+        for spec, class_name, prop_name in (
+            (signature.get("inputs", []), "InputLayer", "hasInputLayer"),
+            (signature.get("outputs", []), "OutputLayer", "hasOutputLayer"),
+        ):
+            cls = getattr(self.ontology, class_name, None)
+            prop = getattr(self.ontology, prop_name, None)
+            if not isinstance(cls, ThingClass) or prop is None:
+                continue
+            for argument in spec:
+                io_name = argument.get("name") or argument.get("argument")
+                if not io_name:
+                    continue
+                existing = name_to_instance.get(io_name)
+                if existing:
+                    io_instance = existing.get("instance")
+                    if isinstance(io_instance, Thing):
+                        if cls not in io_instance.is_a:
+                            io_instance.is_a.append(cls)
+                            self.logger.info(
+                                f"Marked existing layer '{io_name}' as {class_name}."
+                            )
+                        if io_instance not in getattr(network_instance, prop_name, []):
+                            self._link_instances(network_instance, io_instance, prop)
+                    continue
+                io_instance = self._instantiate_and_format_class(cls, io_name, "code")
+                if io_instance is None:
+                    continue
+                self._link_instances(network_instance, io_instance, prop)
+                shape = argument.get("shape")
+                if shape:
+                    prop_shape = self._get_data_property(
+                        "layerInputShape" if class_name == "InputLayer" else "layerOutputShape"
+                    )
+                    if prop_shape is not None:
+                        self._link_data_property(io_instance, prop_shape, json.dumps(shape))
+                name_to_instance[io_name] = {
+                    "instance": io_instance,
+                    "layer_type": class_name,
+                }
+                # connect the IO individual to the layer chain so the graph
+                # stays connected (input -> first consumer, last producer ->
+                # output). nextLayer/previousLayer are declared inverse in the
+                # schema, so only one direction is written to avoid owlready2
+                # double-counting each edge.
+                neighbours = argument.get("feeds") or argument.get("fed_by") or []
+                if neighbours:
+                    for neighbour_name in neighbours:
+                        neighbour = name_to_instance.get(neighbour_name)
+                        if not neighbour:
+                            continue
+                        neighbour_instance = neighbour.get("instance")
+                        if not isinstance(neighbour_instance, Thing):
+                            continue
+                        if class_name == "InputLayer":
+                            self._link_instances(
+                                io_instance, neighbour_instance, self.ontology.nextLayer
+                            )
+                        else:
+                            self._link_instances(
+                                neighbour_instance, io_instance, self.ontology.nextLayer
+                            )
+                self.logger.info(
+                    f"Instantiated {class_name} '{io_name}' for network {network_instance.name}."
+                )
+
+    def _process_inventory_properties(
+        self, network_instance: Thing, entry: InventoryEntry, parsed: dict
+    ) -> None:
+        """
+        Attach capture/provenance data properties (library, torch version, capture
+        key, execution flags, checkpoint size, module/buffer counts) to a Network.
+
+        :param network_instance: the Network instance being populated
+        :param entry: the inventory entry this network came from
+        :param parsed: parsed-code dict for the graph backing this network
+        """
+        db = entry.db_data
+        execution = parsed.get("execution") or {}
+        source = db.capture_source
+        values = {
+            "modelLibrary": db.library or parsed.get("library"),
+            "modelType": entry.model_type,
+            "torchVersion": parsed.get("torch_version"),
+            "captureKey": parsed.get("capture_key"),
+            "graphType": parsed.get("graph_type"),
+            "captureDevice": execution.get("device"),
+            "numModules": len(db.network),
+            "numBuffers": len(db.buffers),
+            "parameterCountKnown": db.parameter_count_known,
+            "architectureOnly": execution.get("architecture_only"),
+            "weightsMaterialized": execution.get("weights_materialized"),
+            "trainingMode": execution.get("training"),
+        }
+        if source is not None:
+            values.update(
+                {
+                    "captureIdentity": source.identity,
+                    "captureSource": source.source,
+                    "captureRevision": source.revision,
+                    "captureTask": source.task,
+                    "tensorScope": source.tensor_scope,
+                    "checkpointBytes": source.checkpoint_bytes,
+                }
+            )
+        for name, value in values.items():
+            if value is None:
+                continue
+            prop = self._get_data_property(name)
+            if prop is not None:
+                self._link_data_property(network_instance, prop, value)
+
+        self._link_data_property(
+            network_instance,
+            self.ontology.total_network_params,
+            entry_parameter_count(entry),
+        )
+        self._add_source_data_property(network_instance, "code")
+        self.logger.info(
+            f"Attached inventory capture properties to {network_instance.name}."
+        )
+
+    def _process_inventory_entry(self, key: str, entry: InventoryEntry) -> None:
+        """
+        Populate the ontology from one inventory entry: an ANNConfiguration plus a
+        Network per captured graph, with layers/parameters from db_data and capture
+        metadata as data properties.
+
+        :param key: the inventory mapping key for this entry
+        :param entry: the validated inventory entry
+        """
+        ann_config_instance = self._instantiate_and_format_class(
+            self.ontology.ANNConfiguration, key, "code"
+        )
+        if ann_config_instance is None:
+            self.logger.error(f"Could not instantiate ANNConfiguration for '{key}'.")
+            return
+
+        source = entry.db_data.capture_source
+        if source is not None:
+            for title_key in ("title", "paper_title"):
+                title = source.metadata.get(title_key)
+                if title and isinstance(title, str):
+                    # NOTE: entitiy_exists() is unreliable here - owlready2 returns
+                    # None (not AttributeError) for unknown entity names.
+                    title_prop = getattr(self.ontology, "hasTitle", None)
+                    if not isinstance(title_prop, DataPropertyClass):
+                        title_prop = create_class_data_property(
+                            self.ontology,
+                            "hasTitle",
+                            self.ontology.ANNConfiguration,
+                            str,
+                            True,
+                        )
+                    self._link_data_property(ann_config_instance, title_prop, title)
+                    break
+
+        graphs = entry_graphs(entry)
+        parsed_docs = to_parsed_code(entry, prune_plumbing=self.prune_plumbing)
+        suffixes = [
+            parsed.get("capture_key_short") or f"graph{index}"
+            for index, parsed in enumerate(parsed_docs)
+        ]
+
+        for suffix, parsed in zip(suffixes, parsed_docs):
+            # The Network individual must not share its IRI with the
+            # ANNConfiguration individual (owlready2 would rename it *_inst).
+            network_instance = self._instantiate_and_format_class(
+                self.ontology.Network, f"{key} {suffix}", "code"
+            )
+            if network_instance is None:
+                continue
+            self._link_instances(
+                ann_config_instance, network_instance, self.ontology.hasNetwork
+            )
+
+            if not parsed["graph"]["node"]:
+                self.logger.warning(
+                    f"No usable layer nodes for '{key}' graph '{suffix}'."
+                )
+                continue
+
+            name_to_instance = self._process_layer_nodes(network_instance, parsed["graph"]["node"], parsed.get("total_num_params"))
+            self._process_inventory_io_layers(network_instance, parsed, name_to_instance)
+            self._process_layer_parameter_properties(
+                name_to_instance, entry, parsed["graph"]["node"]
+            )
+            self._process_inventory_properties(network_instance, entry, parsed)
+            if self.use_decision_model:
+                self._process_task_characterization(network_instance)
+            else:
+                self.logger.info(
+                    "Task characterization skipped (decision model disabled)."
+                )
+            self.logger.info(
+                f"Inventory entry '{key}' (graph '{suffix}') instantiated in the ontology."
+            )
+
+    def run_inventory(self) -> None:
+        """
+        Populate the ontology from a loaded "Neural Network Inventory".
+
+        Layers, parameters and network topology come from db_data.network and
+        db_data.graphs; capture/execution metadata is stored as data properties.
+        Generation-LLM passes are skipped (code/graph-only mode); the laya
+        decision model is used for task characterization unless disabled.
+        Whether shape/mask plumbing ops are ignored or kept follows
+        ``self.prune_plumbing``. The ann name is matched to inventory keys with
+        :func:`_select_inventory_entries`, so partial names such as 'clipseg'
+        still find 'huggingface_CIDAS_clipseg-rd64-refined_...'.
+        """
+        try:
+            if not self.inventory:
+                raise ValueError("No Neural Network Inventory loaded.")
+            if self.use_llm_generation is None:
+                self.use_llm_generation = False
+
+            with self.ontology:
+                start_time = time.time()
+                if not hasattr(self.ontology, "ANNConfiguration"):
+                    raise AttributeError("Class 'ANNConfiguration' not found in ontology.")
+
+                selected = _select_inventory_entries(
+                    self.inventory, self.ann_config_name
+                )
+                for key, entry in selected:
+                    self._process_inventory_entry(key, entry)
+
+                minutes, seconds = divmod(time.time() - start_time, 60)
+                self.logger.info(f"Elapsed time: {int(minutes)}m {seconds:.2f}s.")
+                self.logger.info(
+                    f"Ontology instantiation completed for {len(selected)} of "
+                    f"{len(self.inventory)} inventory entries."
+                )
+                self.save_ontology()
+        except Exception as e:
+            self.logger.error(
+                f"Error during inventory instantiation: {e}", exc_info=True
+            )
+            raise
+
+    def _find_inventory_file(self, ann_path: str) -> Optional[str]:
+        """
+        Locate a "Neural Network Inventory" JSON file inside a directory.
+
+        :param ann_path: directory to search
+        :return: path to the inventory JSON, or None when absent
+        """
+        return find_inventory_file(ann_path)
 
     def _reassign_layer_linkage(self, parent_layer: Thing, child_layer_entry: dict , child_layer_name: str, stored_type: str, name_to_instance: dict , node_data: dict) -> None:
         """
@@ -1207,7 +1810,17 @@ class OntologyProcessor:
             prompt = self.build_prompt(
                 task, query, instructions, examples, extra_instructions
             )
-            response = self._query_llm(prompt, NetworkResponse)
+            # Code-only mode (no paper docs): the network structure comes from the
+            # parsed code graph, so skip the generation-LLM architecture query and
+            # fall through to the deterministic path below.
+            if self.use_llm_generation:
+                response = self._query_llm(prompt, NetworkResponse)
+            else:
+                response = None
+                self.logger.info(
+                    f"Skipping LLM architecture extraction for ANN "
+                    f"'{ann_config_instance_name}' (no paper docs); using parsed code graph."
+                )
 
             answers = ['partially','no','yes']
             answers = {"answer": {"type":"choice","instructions":"Choose the most appropriate answer from this list:\n","criteria": answers}}
@@ -1217,13 +1830,15 @@ class OntologyProcessor:
             self.logger.info(f'response network: {response}')
 
             if not response or not response.answer.architecture:
-                self.logger.warning(
-                    f"No architectures found in ANN '{ann_config_instance_name}'."
-                )
-                return
-
-            details = response.answer.architecture
-            if not details.subnetworks: #and len(unused_pt_networks) > 0:
+                if not self.pt_network_names:
+                    self.logger.warning(
+                        f"No architectures found in ANN '{ann_config_instance_name}'."
+                    )
+                    return
+                details = None
+            else:
+                details = response.answer.architecture
+            if (details is None or not details.subnetworks) and not self.pt_network_names:
                 self.logger.warning(
                     f"No subnetworks found for ANN '{ann_config_instance_name}'."
                 )
@@ -1234,7 +1849,7 @@ class OntologyProcessor:
             # List for keeping track of processed networks from the LLM
             unused_subnetwork_names: List[str] = []
 
-            for subnetwork in details.subnetworks:
+            for subnetwork in (details.subnetworks if details else []):
                 sub_name = subnetwork.name
                 is_independent = subnetwork.is_independent
                 self.logger.info(
@@ -1379,6 +1994,11 @@ class OntologyProcessor:
             raise e
 
     def _process_dataset(self, training_step_instance: Thing) -> None:
+        if not self.use_llm_generation:
+            self.logger.info(
+                "Skipping dataset extraction (code-only mode, no paper docs)."
+            )
+            return
         try:
             if not training_step_instance:
                 self.logger.error(
@@ -1621,12 +2241,18 @@ class OntologyProcessor:
                 task, query, instructions, examples, extra_instructions
             )
 
+            if not self.use_llm_generation:
+                self.logger.info(
+                    "Skipping training hyperparameter extraction "
+                    "(code-only mode, no paper docs)."
+                )
+                return
+
             router = Router(device='cuda')
             text = f"Determine if a json object could be generated based on the given details.\n{instructions}\n{examples}\nNow, for the following:\n{query}\n "
             answers = ['partially','no','yes']
             answers = {"answer": {"type":"choice","instructions":"Choose the most appropriate task from this list:\n","criteria": answers}}
             #print(router.predict(text,answers,model="english"))
-
 
             response = self._query_llm(
                 prompt,
@@ -1720,10 +2346,16 @@ class OntologyProcessor:
                     for file in json_doc_paths:
                         with open(file, "r", encoding="utf-8") as f:
                             data = json.load(f)
-                            for entry in data:
-                                title = entry.get("metadata", {}).get("title")
-                                if title:
-                                    unique_titles.add(title)
+                        # Skip files that are not document-style JSON lists
+                        # (e.g., parsed-code torch graph files which are dicts)
+                        if not isinstance(data, list):
+                            continue
+                        for entry in data:
+                            if not isinstance(entry, dict):
+                                continue
+                            title = entry.get("metadata", {}).get("title")
+                            if title:
+                                unique_titles.add(title)
                     return list(unique_titles)
 
                 json_pdf_paths = glob.glob(
@@ -1733,6 +2365,25 @@ class OntologyProcessor:
                     f"{self.ann_path}/*code_*.json" # code_doc originally
                 )
                 json_paths = json_pdf_paths + json_code_paths
+
+                # "Neural Network Inventory" input takes precedence: when an
+                # inventory is passed explicitly or found in ann_path, the ontology
+                # is populated from db_data.network / db_data.graph instead of the
+                # *code_*.json parsed-code files.
+                if self.inventory is None:
+                    inventory_file = self._find_inventory_file(self.ann_path)
+                    if inventory_file:
+                        self.inventory = load_inventory(inventory_file)
+                        self.logger.info(
+                            f"Found Neural Network Inventory at {inventory_file}."
+                        )
+                if self.inventory:
+                    self.logger.info(
+                        f"Populating ontology from Neural Network Inventory "
+                        f"({len(self.inventory)} entries)."
+                    )
+                    return self.run_inventory()
+
                 if not json_paths:
                     raise FileNotFoundError(
                         f"No JSON doc files found in {self.ann_path}."
@@ -1741,6 +2392,18 @@ class OntologyProcessor:
                     raise ValueError(
                         "All items in list_json_doc_paths must end with .json"
                     )
+
+                # Decide whether generation-LLM passes are used.
+                # Auto: papers (pdf docs) present -> LLM extraction is needed;
+                # code-only -> build everything from the parsed code graph, but
+                # keep the laya decision-model path (its RAG context still comes
+                # from the code docs loaded below).
+                if self.use_llm_generation is None:
+                    self.use_llm_generation = bool(json_pdf_paths)
+                self.logger.info(
+                    f"Generation LLM passes: "
+                    f"{'ENABLED (paper docs found)' if self.use_llm_generation else 'DISABLED (code-only mode)'}."
+                )
 
                 if not hasattr(self.ontology, "ANNConfiguration"):
                     raise AttributeError(
@@ -1778,7 +2441,11 @@ class OntologyProcessor:
             raise
 
 def instantiate_annetto(
-    ann_name: str, ann_path: str, ontology: Ontology, ontology_output_filepath: str, pt_network_names: List[str] = []
+    ann_name: str, ann_path: str, ontology: Ontology, ontology_output_filepath: str, pt_network_names: List[str] = [],
+    use_llm_generation: Optional[bool] = None,
+    inventory: Optional[Union[str, Dict[str, Any]]] = None,
+    use_decision_model: bool = True,
+    prune_plumbing: bool = False,
 ):
     """
     Instantiates an ANN ontology from the provided ANN Configuration filepath.
@@ -1788,6 +2455,17 @@ def instantiate_annetto(
     :param: ann_path: The path to the ANN Configuration JSON files.
     :param: ontology: The ontology to instantiate.
     :param: ontology_output_filepath: The .owl file path of the ontology.
+    :param: use_llm_generation: Whether generation-LLM extraction passes are used.
+        None (default) auto-detects: enabled when *pdf*.json paper docs exist,
+        disabled for code-only inputs (laya decision-model path is always kept).
+    :param: inventory: Optional "Neural Network Inventory" (path to a JSON file /
+        directory, or a validated inventory dict). When provided - or when an
+        inventory JSON is found in ann_path - the ontology is populated from
+        db_data.network / db_data.graph instead of the *code_*.json files.
+    :param: use_decision_model: Whether the laya decision model may be queried.
+    :param: prune_plumbing: Opt in to ignoring shape/index/mask graph ops
+        (SKIPPED_OPS). Default False keeps every graph op as a layer, matching
+        the fx and ONNX extraction paths.
     """
     if not os.path.isdir(ann_path):
         raise NotADirectoryError(f"Path {ann_path} is not a directory.")
@@ -1797,7 +2475,10 @@ def instantiate_annetto(
         raise ValueError("Ontology output file must have a .owl extension.")
     if not hasattr(ontology, "ANNConfiguration"):
         raise AttributeError("Error: Class 'ANNConfiguration' not found in ontology.")
-    if not pt_network_names:
+    # an inventory capture supplies its own graph, so the missing PyTorch module
+    # names are expected there and would only be noise
+    inventory_driven = inventory is not None or find_inventory_file(ann_path) is not None
+    if not pt_network_names and not inventory_driven:
         warnings.warn(
             "No PyTorch networks were passed to instantiate_annetto."
         )
@@ -1815,11 +2496,87 @@ def instantiate_annetto(
         ontology=ontology,
         ontology_output_filepath=ontology_output_filepath,
         pt_network_names=pt_network_names,
+        use_llm_generation=use_llm_generation,
+        inventory=inventory,
+        use_decision_model=use_decision_model,
+        prune_plumbing=prune_plumbing,
     )
     instantiator.run(ann_path)
     print(
         f"Ontology instantiation completed for {ann_name} and saved to {ontology_output_filepath}."
     )
+
+
+def populate_ontology_from_inventory(
+    inventory: Union[str, Dict[str, Any]],
+    ontology: Ontology,
+    ontology_output_filepath: str = C.ONTOLOGY.TEST_ONTOLOGY_PATH,
+    ann_name: str = "",
+    use_decision_model: bool = False,
+    json_schema_check: bool = True,
+    prune_plumbing: bool = False,
+) -> Ontology:
+    """
+    Populate an annett-o ontology from a "Neural Network Inventory" JSON.
+
+    One ANNConfiguration per inventory entry, a Network per captured graph
+    (db_data.graph / db_data.graphs), Layers built from db_data.network modules
+    with I/O and connections from the graph topology, and capture/execution
+    metadata stored as Network-/Layer-level data properties.
+
+    This is the direct entry point for inventory-driven imports and needs no
+    *code_*.json / *pdf*.json docs: pass either a path to the inventory file (or
+    a directory containing it) or an already-validated inventory dict.
+
+    :param: inventory: Path to the inventory JSON (or directory), or inventory dict.
+    :param: ontology: The ontology to populate.
+    :param: ontology_output_filepath: The .owl path to save the ontology to.
+    :param: ann_name: Optional filter - only the entry matching this name is
+        imported; by default every entry in the inventory is imported.
+    :param: use_decision_model: Allow the laya decision model for task
+        characterization (default False -> fully offline).
+    :param: json_schema_check: Validate against nn_inventory_schema.json first.
+    :param: prune_plumbing: Opt in to dropping shape/index/mask graph ops and
+        bridging over them (SKIPPED_OPS). Default False keeps every graph op as a
+        layer, like the PyTorch fx and ONNX extraction paths do.
+    :return: The populated ontology.
+    """
+    if not isinstance(ontology, Ontology):
+        raise TypeError("Ontology must be an instance of the Ontology class.")
+    if not ontology_output_filepath.endswith(".owl"):
+        raise ValueError("Ontology output file must have a .owl extension.")
+    if not hasattr(ontology, "ANNConfiguration"):
+        raise AttributeError("Error: Class 'ANNConfiguration' not found in ontology.")
+
+    if isinstance(inventory, str):
+        loaded = load_inventory(inventory, json_schema_check=json_schema_check)
+        search_path = (
+            inventory if os.path.isdir(inventory) else os.path.dirname(inventory) or "."
+        )
+    else:
+        loaded = (
+            inventory
+            if isinstance(next(iter(inventory.values()), None), InventoryEntry)
+            else validate_inventory(inventory)
+        )
+        search_path = "."
+
+    processor = OntologyProcessor(
+        ann_path=search_path,
+        ann_config_name=ann_name or "",
+        ontology=ontology,
+        ontology_output_filepath=ontology_output_filepath,
+        use_llm_generation=False,
+        use_decision_model=use_decision_model,
+        inventory=loaded,
+        prune_plumbing=prune_plumbing,
+    )
+    processor.run_inventory()
+    print(
+        f"Ontology populated from inventory ({len(loaded)} entries) and saved to "
+        f"{ontology_output_filepath}."
+    )
+    return ontology
 
 
 # For standalone testing

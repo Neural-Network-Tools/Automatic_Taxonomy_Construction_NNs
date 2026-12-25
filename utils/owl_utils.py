@@ -1,5 +1,6 @@
 from owlready2 import *
 from typing import List, Union, Optional, Any, Type
+import hashlib
 import warnings
 from builtins import TypeError
 
@@ -810,6 +811,36 @@ def save_ontology(ontology: Ontology, file_path: str, format: str = "rdfxml"):
     # Save the ontology
     ontology.save(file=file_path, format=format)
 
+def ann_instance_hash(ann_name: str) -> str:
+    """
+    Instance-name prefix the population paths put on every individual they create.
+
+    Mirrors ``OntologyProcessor._generate_hash``: 8 hex chars of md5 over the
+    lowercased/stripped ANN name. Needed to find individuals again for cleanup,
+    because their names are of the form ``{hash}_{sanitized key}``.
+
+    :param ann_name: the ANN name passed to the population pipeline
+    :return: the 8-character instance-name prefix
+    """
+    return hashlib.md5((ann_name or "").lower().strip().encode()).hexdigest()[:8]
+
+
+def ann_config_matches(inst_name: str, ann_config_name: str) -> bool:
+    """True when *inst_name* belongs to the ANN configuration named *ann_config_name*.
+
+    Accepts the hash-prefixed names produced by the population paths, an exact
+    individual name, and the legacy ``{hash}_{name}`` shape stripped of its
+    prefix, so deletions issued from the front end keep working for ontologies
+    populated before the prefix rule existed.
+    """
+    if inst_name == ann_config_name:
+        return True
+    if inst_name.startswith(f"{ann_instance_hash(ann_config_name)}_"):
+        return True
+    stripped = inst_name.split("_", 1)[1] if "_" in inst_name else inst_name
+    return stripped == ann_config_name.lower().strip()
+
+
 def delete_ann_configuration(ontology:Ontology, ann_config_name:str):
     """
     Deletes an ANNConfiguration instance and recursively all instances connected to it.
@@ -818,10 +849,19 @@ def delete_ann_configuration(ontology:Ontology, ann_config_name:str):
     :param ann_config_name: The name of the ANNConfiguration instance to remove.
     """
     ann_instances = get_class_instances(ontology.ANNConfiguration)
-    ann_config_instance = next((inst for inst in ann_instances if inst.name in ann_config_name), None)
+    if not ann_instances:
+        warnings.warn(
+            f"No ANNConfiguration instances found in ontology; "
+            f"nothing to delete for '{ann_config_name}'."
+        )
+        return
+    ann_config_instance = next(
+        (inst for inst in ann_instances if ann_config_matches(inst.name, ann_config_name)),
+        None,
+    )
     if not ann_config_instance:
         raise ValueError(
-            f"Failed to delete ANN instance '{ann_config_instance}.' None type was passed as parameter."
+            f"Failed to delete ANN instance '{ann_config_name}.' No matching ANNConfiguration instance found."
         )
     
     # Set to store all instances to be deleted
